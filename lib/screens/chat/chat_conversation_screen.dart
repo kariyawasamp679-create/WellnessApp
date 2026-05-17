@@ -6,6 +6,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../models/chat_message.dart';
+import '../../models/mood_entry.dart';
 import '../../services/firestore_service.dart';
 import '../../services/gemini_service.dart';
 import '../../services/mood_service.dart';
@@ -364,29 +365,58 @@ class _ChatConversationScreenState extends State<ChatConversationScreen> {
     }
   }
 
-  // Analyze mood from user message and save to local SQLite
+  // Analyze mood from user message using AI (with conversation context as fallback)
   Future<void> _analyzeMoodFromMessage(String text) async {
     try {
-      final result = MoodService.analyzeMessage(text);
-      // Only save if we detected some emotion (not just neutral default)
-      if (result.emotions.length > 1 || !result.emotions.containsKey('neutral')) {
-        final entry = _moodService.analyzeDayMessages(
-          [ChatMessage(
-            id: const Uuid().v4(),
-            text: text,
-            sender: 'user',
-            timestamp: DateTime.now(),
-            conversationId: _conversationId,
-          )],
-          DateTime.now(),
+      // Build recent conversation history for context (last 8 messages)
+      final historyWindow = _messages.length > 8
+          ? _messages.sublist(_messages.length - 8)
+          : List<ChatMessage>.from(_messages);
+
+      // Remove the very last message (the one we just added — not yet prior context)
+      if (historyWindow.isNotEmpty && historyWindow.last.isUser) {
+        historyWindow.removeLast();
+      }
+
+      final recentHistory = historyWindow
+          .map((m) => {'role': m.isUser ? 'user' : 'model', 'text': m.text})
+          .toList();
+
+      // Use AI analysis (falls back to keywords if network fails)
+      final result = await _moodService.analyzeMoodWithAI(text, recentHistory);
+
+      // Save if there is any meaningful emotional signal (not just a neutral default)
+      if (result.mood != 'neutral' || result.score != 5) {
+        final entry = MoodEntry(
+          id: const Uuid().v4(),
+          mood: result.mood,
+          score: result.score,
+          note: result.note.isNotEmpty
+              ? result.note
+              : 'Detected from chat (AI)',
+          source: 'chat',
+          date: DateTime.now(),
+          emotionBreakdown: result.emotions,
         );
+
+        // Save to SQLite (skipped on web automatically by MoodService)
         await _moodService.saveMoodEntry(entry);
-        debugPrint('Mood: Saved mood "${entry.mood}" (${entry.score}/10) from chat');
+
+        // Always also save to Firestore — this is the only persistence on web,
+        // and on mobile it provides cloud backup for the mood data.
+        _firestoreService.saveMoodEntry(entry).catchError(
+          (e) => debugPrint('Mood: Firestore save failed (non-critical): $e'),
+        );
+
+        debugPrint('Mood: ✅ Saved "${entry.mood}" (${entry.score}/10) — ${entry.note}');
+      } else {
+        debugPrint('Mood: ⏭ Skipped neutral-default entry (no emotional signal)');
       }
     } catch (e) {
       debugPrint('Mood analysis error (non-blocking): $e');
     }
   }
+
 
   // Auto-scroll to bottom of chat
   void _scrollToBottom() {
