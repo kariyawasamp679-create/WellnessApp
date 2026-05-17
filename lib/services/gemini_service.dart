@@ -225,4 +225,157 @@ You are NOT a therapist. End with an invitation to keep talking.
     }
     return '${words.take(5).join(' ')}...';
   }
+
+  // ==================== AI MOOD ANALYSIS ====================
+
+  /// Analyse the emotional state of a user message using Gemini.
+  ///
+  /// [userMessage] — the message to analyse.
+  /// [recentHistory] — last few messages for context (role: 'user'/'model', text: '...').
+  ///
+  /// Returns a [MoodAnalysisResult] parsed from Gemini's structured JSON response.
+  /// Throws on network/parse failure — caller should fall back to keyword analysis.
+  static Future<MoodAnalysisResult> analyzeMood(
+    String userMessage,
+    List<Map<String, String>> recentHistory,
+  ) async {
+    // Build a compact conversation context snippet (last 4 turns max)
+    final contextWindow = recentHistory.length > 4
+        ? recentHistory.sublist(recentHistory.length - 4)
+        : recentHistory;
+
+    final contextStr = contextWindow
+        .map((m) => '[${m['role'] == 'user' ? 'User' : 'Serenity'}]: ${m['text']}')
+        .join('\n');
+
+    final prompt = '''
+You are a clinical-grade mood analyser embedded in a mental wellness app for users who may write in informal, broken, or non-native English.
+Your job is to detect the UNDERLYING emotional state of the USER message below — what they FEEL, not what keywords they used.
+
+${contextStr.isNotEmpty ? 'Recent conversation context:\n$contextStr\n' : ''}
+User message to analyse: "$userMessage"
+
+Analysis rules (apply ALL of them):
+1. NEGATION: "not happy", "cant happy", "can't be happy", "no happy", "never calm" → the OPPOSITE emotion.
+2. INABILITY/FRUSTRATION: "cant [positive word]", "cant feel [positive word]", "so [problem] i cant [positive]" → stressed/sad, NOT the positive word.
+3. SARCASM: "oh great, another bad day", "wonderful, everything went wrong" → stressed/sad.
+4. NON-NATIVE ENGLISH: Users may drop articles, use wrong grammar. Focus on MEANING not grammar. "hard exams so i cant happy" means "exams are hard and I can't be happy" → stressed/sad.
+5. CONTEXT WEIGHT: Give 40% weight to the conversation context when the current message is ambiguous.
+6. NEUTRAL: Only return neutral if the message is genuinely factual small-talk with zero emotional content (e.g. "what time is it", "tell me a joke").
+7. EMOTIONS MAP: Include ALL detected emotions, weights summing to ~1.0.
+8. NOTE: One sentence explaining your reasoning.
+
+Valid mood labels: excellent, happy, calm, hopeful, grateful, neutral, stressed, anxious, sad, angry, distressed.
+Score scale: 1 = crisis/distressed, 5 = neutral, 10 = joyful/excellent.
+
+Return ONLY a valid JSON object. No markdown, no prose, no text outside the JSON.
+
+Examples:
+- "im sad" → {"score":2,"mood":"sad","emotions":{"sad":1.0},"note":"Direct expression of sadness."}
+- "lot of exam stress" → {"score":3,"mood":"stressed","emotions":{"stressed":0.8,"anxious":0.2},"note":"User explicitly states exam-related stress."}
+- "hard exams so i cant happy" → {"score":3,"mood":"stressed","emotions":{"stressed":0.6,"sad":0.4},"note":"User cannot feel happy due to exam difficulty — negation of happiness indicates sadness/stress."}
+- "oh great another mess" → {"score":3,"mood":"stressed","emotions":{"stressed":0.7,"angry":0.3},"note":"Sarcastic use of 'great' signals frustration, not happiness."}
+- "feeling really grateful today" → {"score":9,"mood":"grateful","emotions":{"grateful":1.0},"note":"Explicit expression of gratitude."}
+''';
+
+
+    final requestBody = {
+      'contents': [
+        {
+          'role': 'user',
+          'parts': [
+            {'text': prompt}
+          ],
+        }
+      ],
+      'generationConfig': {
+        'temperature': 0.2,   // Low temperature for deterministic, structured output
+        'topP': 0.8,
+        'maxOutputTokens': 256,
+        'thinkingConfig': {
+          'thinkingBudget': 0, // Disable thinking for speed
+        },
+      },
+    };
+
+    debugPrint('MoodAI: Sending mood-analysis request for "${userMessage.length > 60 ? '${userMessage.substring(0, 60)}…' : userMessage}"');
+
+    final url = '$_baseUrl?key=$_apiKey';
+    final response = await http
+        .post(
+          Uri.parse(url),
+          headers: {'Content-Type': 'application/json'},
+          body: jsonEncode(requestBody),
+        )
+        .timeout(const Duration(seconds: 15));
+
+    if (response.statusCode != 200) {
+      throw Exception('MoodAI: HTTP ${response.statusCode}');
+    }
+
+    final data = jsonDecode(response.body);
+    final candidates = data['candidates'] as List?;
+    if (candidates == null || candidates.isEmpty) {
+      throw Exception('MoodAI: No candidates in response');
+    }
+
+    final parts = candidates[0]['content']?['parts'] as List?;
+    if (parts == null || parts.isEmpty) {
+      throw Exception('MoodAI: No parts in candidate');
+    }
+
+    // Extract text, stripping any markdown code fences Gemini might add
+    String rawText = '';
+    for (var part in parts) {
+      if (part is Map && part.containsKey('text') && !part.containsKey('thought')) {
+        rawText = (part['text'] as String).trim();
+        break;
+      }
+    }
+
+    // Strip ```json ... ``` wrappers if present
+    rawText = rawText
+        .replaceAll(RegExp(r'^```json\s*', multiLine: false), '')
+        .replaceAll(RegExp(r'^```\s*', multiLine: false), '')
+        .replaceAll(RegExp(r'\s*```$', multiLine: false), '')
+        .trim();
+
+    debugPrint('MoodAI: Raw JSON → $rawText');
+
+    final json = jsonDecode(rawText) as Map<String, dynamic>;
+
+    final score = (json['score'] as num).toInt().clamp(1, 10);
+    final mood = json['mood'] as String? ?? 'neutral';
+    final note = json['note'] as String? ?? '';
+
+    Map<String, double> emotions = {};
+    final rawEmotions = json['emotions'];
+    if (rawEmotions is Map) {
+      for (var entry in rawEmotions.entries) {
+        emotions[entry.key.toString()] = (entry.value as num).toDouble();
+      }
+    }
+
+    debugPrint('MoodAI: Result → mood=$mood score=$score note=$note');
+
+    return MoodAnalysisResult(score: score, mood: mood, emotions: emotions, note: note);
+  }
+}
+
+// ==================== MOOD ANALYSIS RESULT ====================
+
+/// Structured result returned by both AI and keyword mood analysers.
+class MoodAnalysisResult {
+  final int score;
+  final String mood;
+  final Map<String, double> emotions;
+  /// Human-readable reasoning note (AI only; empty for keyword fallback)
+  final String note;
+
+  const MoodAnalysisResult({
+    required this.score,
+    required this.mood,
+    required this.emotions,
+    this.note = '',
+  });
 }
