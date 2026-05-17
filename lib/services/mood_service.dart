@@ -1,12 +1,18 @@
 // mood_service.dart - Analyzes chat messages to detect mood patterns
 // Provides mood tracking, trend analysis, and activity suggestions
 // NOTE: SQLite storage is skipped on Web — use Firestore for web persistence.
+//
+// Mood detection strategy:
+//   1. ONLINE  → GeminiService.analyzeMood()  (LLM, understands sarcasm/negation/context)
+//   2. OFFLINE → analyzeMessage()              (keyword fallback, instant, no network)
 
+import 'dart:async';
 import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
 import 'package:sqflite/sqflite.dart' show ConflictAlgorithm;
 import '../models/mood_entry.dart';
 import '../models/chat_message.dart';
 import 'database_service.dart';
+import 'gemini_service.dart' show GeminiService, MoodAnalysisResult;
 import 'package:uuid/uuid.dart';
 
 class MoodService {
@@ -14,7 +20,32 @@ class MoodService {
 
   // ==================== MOOD ANALYSIS FROM CHAT ====================
 
-  /// Analyze a chat message and return a mood score (1-10) and detected emotions
+  /// AI-powered mood analysis — tries Gemini first, falls back to keyword scan.
+  /// Works on ALL platforms (web + mobile) since Gemini is HTTP-based.
+  ///
+  /// [text]          — the user's latest message.
+  /// [recentHistory] — last few messages as [{role, text}] for Gemini context.
+  Future<MoodAnalysisResult> analyzeMoodWithAI(
+    String text,
+    List<Map<String, String>> recentHistory,
+  ) async {
+    // Always try AI first (Gemini is HTTP — works on web and mobile)
+    try {
+      final result = await GeminiService.analyzeMood(text, recentHistory)
+          .timeout(const Duration(seconds: 20));
+      debugPrint('MoodAI: ✅ AI result → ${result.mood} (${result.score}/10) | ${result.note}');
+      return result;
+    } on TimeoutException {
+      debugPrint('MoodAI: ⏱ Timeout — falling back to keyword analysis');
+    } catch (e) {
+      debugPrint('MoodAI: ⚠ AI failed ($e) — falling back to keyword analysis');
+    }
+    // Network / API failure fallback
+    return analyzeMessage(text);
+  }
+
+  /// Keyword-based mood analyser — offline fallback only.
+  /// Scans for emotion keywords and negations, returns a 1–10 score.
   static MoodAnalysisResult analyzeMessage(String text) {
     final lowerText = text.toLowerCase();
     Map<String, double> emotions = {};
@@ -439,19 +470,7 @@ class MoodService {
 }
 
 // ==================== HELPER CLASSES ====================
-
-/// Result from mood analysis
-class MoodAnalysisResult {
-  final int score;
-  final String mood;
-  final Map<String, double> emotions;
-
-  MoodAnalysisResult({
-    required this.score,
-    required this.mood,
-    required this.emotions,
-  });
-}
+// NOTE: MoodAnalysisResult is defined in gemini_service.dart and re-exported via import.
 
 /// Daily mood data point for charts
 class DailyMoodData {
@@ -468,5 +487,4 @@ enum MoodTrend {
   stable,
   insufficient, // Not enough data
 }
-
 
