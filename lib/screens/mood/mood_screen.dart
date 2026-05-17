@@ -6,7 +6,6 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:intl/intl.dart';
 import 'package:uuid/uuid.dart';
 import '../../models/mood_entry.dart';
-import '../../models/chat_message.dart';
 import '../../services/mood_service.dart';
 import '../../services/firestore_service.dart';
 import '../../l10n/app_localizations.dart';
@@ -52,19 +51,35 @@ class _MoodScreenState extends State<MoodScreen> with SingleTickerProviderStateM
     setState(() => _isLoading = true);
 
     try {
-      // Try to analyze today's chat data if no mood entry exists yet
-      await _analyzeTodayChatsIfNeeded();
+      // 1. Load from SQLite (primary — works offline, fastest)
+      List<MoodEntry> entries = await _moodService.getRecentMoodEntries(_selectedDays);
 
-      // Load all mood data
-      final entries = await _moodService.getRecentMoodEntries(_selectedDays);
-      final dailyScores = await _moodService.getDailyMoodScores(_selectedDays);
-      final distribution = await _moodService.getMoodDistribution(_selectedDays);
-      final trend = await _moodService.getMoodTrend();
-      final avg = await _moodService.getAverageMoodScore(_selectedDays);
-      final today = await _moodService.getTodayMood();
+      // 2. If SQLite is empty (e.g. web platform or first run), load from Firestore
+      if (entries.isEmpty) {
+        debugPrint('MoodScreen: SQLite empty, trying Firestore...');
+        try {
+          entries = await _firestoreService
+              .getRecentMoodEntries(_selectedDays)
+              .timeout(const Duration(seconds: 6));
+          debugPrint('MoodScreen: Loaded ${entries.length} entries from Firestore');
+        } catch (e) {
+          debugPrint('MoodScreen: Firestore fallback failed: $e');
+        }
+      }
 
-      // Get activity suggestions based on latest mood
-      List<ActivitySuggestion> suggestions = [];
+      // 3. Compute all derived stats from the loaded entries
+      final dailyScores   = _computeDailyScores(entries);
+      final distribution  = _computeDistribution(entries);
+      final trend         = _computeTrend(entries);
+      final avg           = entries.isEmpty
+          ? 5.0
+          : entries.fold<int>(0, (s, e) => s + e.score) / entries.length;
+
+      // 4. Today's mood — prefer the most recent non-neutral AI entry from today
+      final today = _pickTodayMood(entries);
+
+      // 5. Activity suggestions based on current/latest mood
+      List<ActivitySuggestion> suggestions;
       if (today != null) {
         suggestions = _moodService.getActivitySuggestions(today.mood, today.score);
       } else if (entries.isNotEmpty) {
@@ -75,14 +90,14 @@ class _MoodScreenState extends State<MoodScreen> with SingleTickerProviderStateM
       }
 
       setState(() {
-        _recentEntries = entries;
-        _dailyScores = dailyScores;
+        _recentEntries    = entries;
+        _dailyScores      = dailyScores;
         _moodDistribution = distribution;
-        _trend = trend;
-        _averageScore = avg;
-        _todayMood = today;
-        _suggestions = suggestions;
-        _isLoading = false;
+        _trend            = trend;
+        _averageScore     = avg;
+        _todayMood        = today;
+        _suggestions      = suggestions;
+        _isLoading        = false;
       });
     } catch (e) {
       debugPrint('MoodScreen: Error loading data: $e');
@@ -90,50 +105,64 @@ class _MoodScreenState extends State<MoodScreen> with SingleTickerProviderStateM
     }
   }
 
-  /// Analyze today's chats and generate a mood entry if one doesn't exist yet
-  Future<void> _analyzeTodayChatsIfNeeded() async {
-    try {
-      final existing = await _moodService.getTodayMood();
-      if (existing != null && existing.source == 'chat') return;
+  // ==================== LOCAL DATA COMPUTATION ====================
 
-      // Try to get today's chat messages from Firestore
-      // If Firestore fails (API disabled/timeout), mood analysis still works
-      // because the chat screen saves mood entries locally after each message
-      try {
-        final conversations = await _firestoreService.getConversations()
-            .timeout(const Duration(seconds: 5));
-        if (conversations.isNotEmpty) {
-          final now = DateTime.now();
-          final startOfDay = DateTime(now.year, now.month, now.day);
+  /// Pick today's best mood entry — most recent non-neutral AI or manual entry.
+  /// Falls back to most recent entry of any kind if all are neutral.
+  MoodEntry? _pickTodayMood(List<MoodEntry> entries) {
+    final now = DateTime.now();
+    final startOfDay = DateTime(now.year, now.month, now.day);
+    final todayEntries = entries
+        .where((e) => e.date.isAfter(startOfDay) || _isSameDay(e.date, now))
+        .toList()
+      ..sort((a, b) => b.date.compareTo(a.date)); // newest first
 
-          List<ChatMessage> todayMessages = [];
-          for (var conv in conversations) {
-            if (conv.lastMessageAt.isAfter(startOfDay)) {
-              final messages = await _firestoreService
-                  .getConversationMessages(conv.id)
-                  .timeout(const Duration(seconds: 5));
-              todayMessages.addAll(
-                messages.where((m) => m.timestamp.isAfter(startOfDay) && m.isUser),
-              );
-            }
-          }
+    if (todayEntries.isEmpty) return null;
 
-          if (todayMessages.isNotEmpty) {
-            final moodEntry = _moodService.analyzeDayMessages(todayMessages, DateTime.now());
-            await _moodService.saveMoodEntry(moodEntry);
+    // Prefer first non-neutral entry (highest signal)
+    final meaningful = todayEntries.where((e) => e.mood != 'neutral' || e.score != 5).toList();
+    if (meaningful.isNotEmpty) return meaningful.first;
 
-            // Also save to Firestore (non-blocking)
-            _firestoreService.saveMoodEntry(moodEntry).catchError(
-              (e) => debugPrint('Firestore: save mood error: $e'),
-            );
-          }
-        }
-      } catch (e) {
-        debugPrint('MoodScreen: Firestore chat fetch failed (using local data): $e');
-      }
-    } catch (e) {
-      debugPrint('MoodScreen: Error analyzing chats: $e');
+    return todayEntries.first; // All neutral — just show the latest
+  }
+
+  bool _isSameDay(DateTime a, DateTime b) =>
+      a.year == b.year && a.month == b.month && a.day == b.day;
+
+  /// Aggregate entries by day and compute average score per day.
+  List<DailyMoodData> _computeDailyScores(List<MoodEntry> entries) {
+    final Map<String, List<MoodEntry>> grouped = {};
+    for (var e in entries) {
+      final key = '${e.date.year}-${e.date.month.toString().padLeft(2, '0')}-${e.date.day.toString().padLeft(2, '0')}';
+      grouped.putIfAbsent(key, () => []).add(e);
     }
+    final result = grouped.entries.map((kv) {
+      final avg = kv.value.fold<int>(0, (s, e) => s + e.score) / kv.value.length;
+      return DailyMoodData(date: DateTime.parse(kv.key), score: avg);
+    }).toList()
+      ..sort((a, b) => a.date.compareTo(b.date));
+    return result;
+  }
+
+  /// Count how many times each mood label appears.
+  Map<String, int> _computeDistribution(List<MoodEntry> entries) {
+    final Map<String, int> dist = {};
+    for (var e in entries) {
+      dist[e.mood] = (dist[e.mood] ?? 0) + 1;
+    }
+    return dist;
+  }
+
+  /// Compare first vs second half average to determine trend direction.
+  MoodTrend _computeTrend(List<MoodEntry> entries) {
+    if (entries.length < 3) return MoodTrend.insufficient;
+    final mid = entries.length ~/ 2;
+    final firstAvg  = entries.sublist(0, mid).fold<int>(0, (s, e) => s + e.score) / mid;
+    final secondAvg = entries.sublist(mid).fold<int>(0, (s, e) => s + e.score) / (entries.length - mid);
+    final diff = secondAvg - firstAvg;
+    if (diff > 1.0) return MoodTrend.improving;
+    if (diff < -1.0) return MoodTrend.declining;
+    return MoodTrend.stable;
   }
 
   @override
